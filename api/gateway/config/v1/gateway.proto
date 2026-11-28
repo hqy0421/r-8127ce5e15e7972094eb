@@ -43,6 +43,13 @@ message Endpoint {
     string host = 10;
     // stream endpoints are used to support bidirectional request/response like websocket or grpc stream.
     bool stream = 11;
+    // max_request_body_size is the maximum number of request body bytes the gateway
+    // is willing to buffer (for retry replay) before forwarding to this endpoint.
+    // Requests whose body exceeds the limit are rejected before forwarding, even
+    // when the client uses chunked transfer encoding without a Content-Length.
+    // 0 means the proxy-wide default limit applies; a negative value disables
+    // the per-endpoint limit (the proxy-wide memory cap still applies).
+    int64 max_request_body_size = 12;
 }
 
 message Middleware {

@@ -18,6 +18,25 @@ HTTP -> Proxy -> Router -> Middleware -> Client -> Selector -> Node
 * regex: /api/echo/[a-z]+
 * restful: /api/echo/{name}
 
+## Request body buffering
+
+Non-streaming endpoints buffer the full request body in memory so that retries
+can replay the exact same bytes. Buffering is bounded on two levels:
+
+* `maxRequestBodySize` on an endpoint caps a single request body in bytes. A
+  request over the limit is rejected with `413 Request Entity Too Large`
+  before it is forwarded, including chunked uploads that carry no
+  `Content-Length`. `0` falls back to the proxy default; a negative value
+  disables the per-route limit.
+* a proxy-wide memory budget (configured with the `WithMaxBufferedMemory`
+  option) caps the total memory held by concurrently buffered uploads. When
+  the budget is exhausted the request fails fast with
+  `503 Service Unavailable` instead of growing memory without bound.
+
+On read errors, timeouts or client cancellation the reserved memory is always
+released. Stream endpoints are not buffered and keep their pass-through
+semantics.
+
 ## Middleware
 * cors
 * auth

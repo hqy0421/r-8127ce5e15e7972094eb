@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,10 +20,20 @@ import (
 	config "github.com/go-kratos/gateway/api/gateway/config/v1"
 	"github.com/go-kratos/gateway/client"
 	"github.com/go-kratos/gateway/middleware"
+	"github.com/go-kratos/gateway/proxy/bodybuffer"
 	"github.com/go-kratos/gateway/router"
 	"github.com/go-kratos/gateway/router/mux"
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-kratos/kratos/v2/selector"
+)
+
+const (
+	// defaultMaxRequestBodySize is the per-request body size applied to a route
+	// when it does not configure its own max_request_body_size.
+	defaultMaxRequestBodySize int64 = 32 << 20 // 32MiB
+	// defaultMaxBufferedMemory is the proxy-wide hard cap on resident memory
+	// occupied by concurrently buffered request bodies.
+	defaultMaxBufferedMemory int64 = 256 << 20 // 256MiB
 )
 
 // Option is proxy option.
@@ -34,6 +43,25 @@ type Option func(*Proxy)
 func WithObservable(o Observable) Option {
 	return func(p *Proxy) {
 		p.observable = o
+	}
+}
+
+// WithMaxRequestBodySize sets the default per-request body size limit in bytes
+// used by routes without an explicit max_request_body_size configuration. A
+// non-positive value disables the default per-request limit; the proxy-wide
+// memory cap still applies.
+func WithMaxRequestBodySize(limit int64) Option {
+	return func(p *Proxy) {
+		p.maxRequestBodySize = limit
+	}
+}
+
+// WithMaxBufferedMemory sets the proxy-wide hard cap in bytes on memory held
+// by concurrently buffered request bodies. A non-positive value removes the
+// cap.
+func WithMaxBufferedMemory(limit int64) Option {
+	return func(p *Proxy) {
+		p.maxBufferedMemory = limit
 	}
 }
 
@@ -70,6 +98,9 @@ type Proxy struct {
 	notFoundHandler              http.Handler
 	methodNotAllowedHandler      http.Handler
 	prepareAttemptTimeoutContext AttemptTimeoutContext
+	maxRequestBodySize           int64
+	maxBufferedMemory            int64
+	bodyPool                     *bodybuffer.Pool
 }
 
 // New is new a gateway proxy.
@@ -80,6 +111,8 @@ func New(clientFactory client.Factory, middlewareFactory middleware.FactoryV2, o
 		prepareAttemptTimeoutContext: defaultAttemptTimeoutContext,
 		notFoundHandler:              http.HandlerFunc(notFoundHandler),
 		methodNotAllowedHandler:      http.HandlerFunc(methodNotAllowedHandler),
+		maxRequestBodySize:           defaultMaxRequestBodySize,
+		maxBufferedMemory:            defaultMaxBufferedMemory,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -88,8 +121,23 @@ func New(clientFactory client.Factory, middlewareFactory middleware.FactoryV2, o
 	if p.observable == nil {
 		p.observable = NewObservable()
 	}
+	p.bodyPool = bodybuffer.NewPool(p.maxBufferedMemory)
 	p.router.Store(mux.NewRouter(p.notFoundHandler, p.methodNotAllowedHandler))
 	return p, nil
+}
+
+// routeBodyLimit resolves the per-request body size limit for an endpoint.
+// An explicit positive endpoint value wins; zero falls back to the proxy-wide
+// default; a negative value disables the per-request limit entirely.
+func (p *Proxy) routeBodyLimit(e *config.Endpoint) int64 {
+	switch {
+	case e.GetMaxRequestBodySize() > 0:
+		return e.GetMaxRequestBodySize()
+	case e.GetMaxRequestBodySize() < 0:
+		return 0
+	default:
+		return p.maxRequestBodySize
+	}
 }
 
 func (p *Proxy) buildMiddleware(ms []*config.Middleware, next http.RoundTripper) (http.RoundTripper, error) {
@@ -192,16 +240,22 @@ func (p *Proxy) buildEndpoint(buildCtx *client.BuildContext, e *config.Endpoint,
 			return
 		}
 
-		body, err := io.ReadAll(req.Body)
+		// Buffer the request body so retries replay the exact same bytes.
+		// The buffer is bounded by both the route's body size limit and the
+		// proxy-wide memory budget; Close releases the reserved memory on every
+		// exit path, including read errors, timeouts and cancellations.
+		// Buffering observes the original request context (client connection
+		// lifecycle), not the endpoint timeout context: upload pace is governed
+		// by the client, while attempt timeouts are enforced during RoundTrip.
+		bodyBuf := p.bodyPool.NewBuffer(p.routeBodyLimit(e))
+		defer bodyBuf.Close()
+		received, err := bodyBuf.ReadFrom(req.Context(), req.Body, req.ContentLength)
 		if err != nil {
-			writeError(w, req, e, err, observer)
+			writeBodyError(w, req, e, err, observer)
 			return
 		}
-		observer.HandleReceivedBytes(req, int64(len(body)))
-		req.GetBody = func() (io.ReadCloser, error) {
-			reader := bytes.NewReader(body)
-			return io.NopCloser(reader), nil
-		}
+		observer.HandleReceivedBytes(req, received)
+		req.GetBody = bodyBuf.GetBody
 
 		var resp *http.Response
 		for i := 0; i < retryStrategy.attempts; i++ {
@@ -229,8 +283,8 @@ func (p *Proxy) buildEndpoint(buildCtx *client.BuildContext, e *config.Endpoint,
 			}
 			tryCtx, cancel := p.prepareAttemptTimeoutContext(ctx, req, retryStrategy.perTryTimeout)
 			defer cancel()
-			reader := bytes.NewReader(body)
-			req.Body = io.NopCloser(reader)
+			// every attempt gets a fresh reader over the same buffered bytes.
+			req.Body = io.NopCloser(bodyBuf.Reader())
 			resp, err = tripper.RoundTrip(req.Clone(tryCtx))
 			if err != nil {
 				markFailed(w, req, i, err)

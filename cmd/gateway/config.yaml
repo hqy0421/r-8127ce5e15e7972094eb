@@ -24,6 +24,9 @@ endpoints:
     timeout: 1s
     protocol: HTTP
     host: localhost
+    # Reject uploads larger than 8MiB before forwarding (buffered for retry replay).
+    # 0 uses the proxy default; a negative value disables the per-route limit.
+    maxRequestBodySize: 8388608
     backends:
       - target: '127.0.0.1:8000'
 #      - target: 'discovery:///bbs'

@@ -26,10 +26,11 @@ func equalTo() *configv1.Gateway {
 		// },
 		Endpoints: []*configv1.Endpoint{
 			{
-				Path:     "/helloworld/*",
-				Protocol: configv1.Protocol_HTTP,
-				Host:     "localhost",
-				Timeout:  &durationpb.Duration{Seconds: 1},
+				Path:               "/helloworld/*",
+				Protocol:           configv1.Protocol_HTTP,
+				Host:               "localhost",
+				Timeout:            &durationpb.Duration{Seconds: 1},
+				MaxRequestBodySize: 8388608,
 				Backends: []*configv1.Backend{
 					{
 						Target: "127.0.0.1:8000",
